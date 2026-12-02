@@ -243,6 +243,31 @@ def choose_keep(a, b):
     return a if score_a >= score_b else b
 
 
+def format_resolution(video):
+    width = video["width"]
+    height = video["height"]
+    if height <= 0:
+        return f"{width}x{height}"
+
+    standard_heights = {
+        2160: "2160p",
+        1440: "1440p",
+        1080: "1080p",
+        720: "720p",
+        576: "576p",
+        480: "480p",
+        360: "360p",
+        240: "240p"
+    }
+    if height in standard_heights:
+        return standard_heights[height]
+    return f"{width}x{height}"
+
+
+def format_size(size):
+    return f"{size / (1024 ** 2):.2f} MB"
+
+
 def duplicate_groups(videos, pairs):
     video_by_path = {video["path"]: video for video in videos}
     adjacency = defaultdict(set)
@@ -428,6 +453,14 @@ def main(
             click.echo(
                 f"Bitrates: {pair['a']['video_bitrate'] / 1_000_000:.2f} Mbps "
                 f"vs {pair['b']['video_bitrate'] / 1_000_000:.2f} Mbps"
+            )
+            click.echo(
+                f"Resolution: {format_resolution(pair['a'])} "
+                f"vs {format_resolution(pair['b'])}"
+            )
+            click.echo(
+                f"File Size: {format_size(pair['a']['file_size'])} "
+                f"vs {format_size(pair['b']['file_size'])}"
             )
             click.echo("-" * 80)
 

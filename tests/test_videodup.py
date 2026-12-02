@@ -234,7 +234,13 @@ class VideoDupTests(unittest.TestCase):
 
     def test_duplicate_report_uses_group_and_pair_summary_format(self):
         first = video("/videos/a.mp4")
-        second = video("/videos/b.mp4", width=1280)
+        first["file_size"] = 2 * 1024 * 1024
+        second = video(
+            "/videos/b.mp4",
+            width=1280,
+            height=720
+        )
+        second["file_size"] = 3 * 1024 * 1024
         hashes = [imagehash.hex_to_hash("0" * 16)] * len(
             videodup.FRAME_POSITIONS
         )
@@ -255,6 +261,14 @@ class VideoDupTests(unittest.TestCase):
         self.assertIn("B: /videos/b.mp4", result.output)
         self.assertIn("Suggested keep: /videos/b.mp4", result.output)
         self.assertIn("Bitrates: 1.00 Mbps vs 1.00 Mbps", result.output)
+        self.assertIn("Resolution: 360p vs 720p", result.output)
+        self.assertIn("File Size: 2.00 MB vs 3.00 MB", result.output)
+
+    def test_format_resolution_falls_back_to_dimensions_for_nonstandard_height(self):
+        self.assertEqual(
+            videodup.format_resolution(video("odd-size.mp4", width=700, height=400)),
+            "700x400"
+        )
 
     def test_scanning_progress_has_colon_after_label(self):
         with tempfile.TemporaryDirectory() as directory:
