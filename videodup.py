@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 
 import json
-import os
+import math
 import pathlib
+import shlex
+import shutil
 import subprocess
 import tempfile
 from collections import defaultdict
-from itertools import combinations
 
 import click
 from PIL import Image
@@ -22,204 +23,212 @@ FRAME_POSITIONS = [0.10, 0.30, 0.50, 0.70, 0.90]
 
 MAX_DURATION_DIFF = 1.0
 PHASH_DISTANCE_THRESHOLD = 8.0
+MIN_COMPARABLE_FRAMES = 3
+FFPROBE_TIMEOUT_SECONDS = 30
+FFMPEG_TIMEOUT_SECONDS = 300
 
 
-def run(cmd):
+def run(cmd, timeout):
     return subprocess.run(
         cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
-        check=False
+        check=False,
+        timeout=timeout
     )
 
 
 def ffprobe(path):
-
-    result = run([
-        "ffprobe",
-        "-v", "quiet",
-        "-print_format", "json",
-        "-show_streams",
-        "-show_format",
-        str(path)
-    ])
+    try:
+        result = run([
+            "ffprobe",
+            "-v", "error",
+            "-print_format", "json",
+            "-show_entries",
+            "format=duration,size:stream=index,codec_type,width,height,"
+            "r_frame_rate,avg_frame_rate,bit_rate,duration,disposition",
+            str(path)
+        ], timeout=FFPROBE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        click.echo(f"Skipping {path}: ffprobe timed out.", err=True)
+        return None
 
     if result.returncode:
+        detail = result.stderr.strip() or "unknown ffprobe error"
+        click.echo(f"Skipping {path}: {detail}", err=True)
         return None
 
     try:
         data = json.loads(result.stdout)
-    except Exception:
+    except json.JSONDecodeError as error:
+        click.echo(f"Skipping {path}: invalid ffprobe JSON: {error}", err=True)
         return None
 
-    video_stream = None
+    if not isinstance(data, dict) or not isinstance(data.get("streams"), list):
+        click.echo(f"Skipping {path}: ffprobe returned unexpected JSON.", err=True)
+        return None
 
-    for stream in data.get("streams", []):
-        if stream.get("codec_type") == "video":
-            video_stream = stream
-            break
+    video_stream = next(
+        (
+            stream for stream in data.get("streams", [])
+            if isinstance(stream, dict)
+            and stream.get("codec_type") == "video"
+            and not (stream.get("disposition") or {}).get("attached_pic", 0)
+        ),
+        None
+    )
 
     if not video_stream:
+        click.echo(f"Skipping {path}: no video stream found.", err=True)
+        return None
+
+    format_info = data.get("format")
+    if not isinstance(format_info, dict):
+        format_info = {}
+    try:
+        duration_value = format_info.get("duration")
+        if duration_value in (None, "", "N/A"):
+            duration_value = video_stream.get("duration")
+        duration = float(duration_value)
+        width = int(video_stream["width"])
+        height = int(video_stream["height"])
+        stream_index = int(video_stream["index"])
+        size_value = format_info.get("size")
+        file_size = int(
+            size_value if size_value not in (None, "", "N/A")
+            else path.stat().st_size
+        )
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        click.echo(f"Skipping {path}: incomplete video metadata: {error}", err=True)
+        return None
+
+    try:
+        video_bitrate = int(video_stream.get("bit_rate") or 0)
+    except (TypeError, ValueError):
+        video_bitrate = 0
+
+    if not math.isfinite(duration) or duration <= 0 or width <= 0 or height <= 0:
+        click.echo(f"Skipping {path}: invalid duration or video dimensions.", err=True)
         return None
 
     fps = 0.0
-
-    rate = video_stream.get(
-        "r_frame_rate",
-        "0/1"
-    )
-
-    try:
-        num, den = rate.split("/")
-        fps = float(num) / float(den)
-    except Exception:
-        pass
+    for rate in (
+        video_stream.get("avg_frame_rate"),
+        video_stream.get("r_frame_rate")
+    ):
+        try:
+            numerator, denominator = map(int, rate.split("/"))
+            if denominator:
+                fps = numerator / denominator
+                break
+        except (AttributeError, ValueError):
+            continue
 
     return {
         "path": str(path),
-        "duration": float(
-            data["format"].get("duration", 0)
-        ),
-        "width": int(
-            video_stream.get("width", 0)
-        ),
-        "height": int(
-            video_stream.get("height", 0)
-        ),
+        "duration": duration,
+        "width": width,
+        "height": height,
         "fps": round(fps, 3),
-        "video_bitrate": int(
-            video_stream.get("bit_rate", 0) or 0
-        ),
-        "file_size": int(
-            data["format"].get("size", 0)
-        )
+        "video_bitrate": video_bitrate,
+        "file_size": file_size,
+        "video_stream_index": stream_index
     }
 
 
-def extract_frame(video, timestamp, outfile):
-
-    result = run([
-        "ffmpeg",
-        "-loglevel",
-        "error",
-        "-y",
-        "-ss",
-        str(timestamp),
-        "-i",
-        video,
-        "-frames:v",
-        "1",
-        outfile
-    ])
-
-    return result.returncode == 0
-
-
 def compute_video_hashes(info):
-
-    hashes = []
-
+    timestamps = [info["duration"] * pct for pct in FRAME_POSITIONS]
+    hashes = [None] * len(timestamps)
     with tempfile.TemporaryDirectory() as tmp:
+        command = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-nostdin",
+            "-y"
+        ]
+        for timestamp in timestamps:
+            command.extend([
+                "-ss", f"{timestamp:.6f}",
+                "-i", info["path"]
+            ])
 
-        duration = info["duration"]
+        frame_paths = []
+        for index in range(len(timestamps)):
+            frame_path = pathlib.Path(tmp) / f"{index}.png"
+            frame_paths.append(frame_path)
+            command.extend([
+                "-map", f"{index}:{info['video_stream_index']}",
+                "-frames:v", "1",
+                str(frame_path)
+            ])
 
-        for pct in FRAME_POSITIONS:
+        try:
+            result = run(command, timeout=FFMPEG_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            click.echo(f"Frame sampling timed out: {info['path']}", err=True)
+            return hashes
 
-            ts = duration * pct
+        if result.returncode:
+            detail = result.stderr.strip() or "unknown ffmpeg error"
+            click.echo(f"Frame sampling failed for {info['path']}: {detail}", err=True)
+            return hashes
 
-            frame = os.path.join(
-                tmp,
-                f"{int(pct * 100)}.png"
-            )
-
-            ok = extract_frame(
-                info["path"],
-                ts,
-                frame
-            )
-
-            if not ok:
-                continue
-
+        for index, frame_path in enumerate(frame_paths):
             try:
-                h = imagehash.phash(
-                    Image.open(frame)
+                with Image.open(frame_path) as frame:
+                    hashes[index] = imagehash.phash(frame)
+            except (OSError, ValueError) as error:
+                click.echo(
+                    f"Could not hash sample {index + 1} from {info['path']}: {error}",
+                    err=True
                 )
-
-                hashes.append(h)
-
-            except Exception:
-                pass
 
     return hashes
 
 
 def average_hash_distance(hashes1, hashes2):
-
     if not hashes1 or not hashes2:
         return None
 
-    count = min(len(hashes1), len(hashes2))
-
-    distances = []
-
-    for i in range(count):
-        distances.append(
-            hashes1[i] - hashes2[i]
-        )
-
-    return (
-        sum(distances) / len(distances)
-        if distances
-        else None
-    )
+    distances = [
+        hash1 - hash2
+        for hash1, hash2 in zip(hashes1, hashes2)
+        if hash1 is not None and hash2 is not None
+    ]
+    if len(distances) < MIN_COMPARABLE_FRAMES:
+        return None
+    return sum(distances) / len(distances)
 
 
 def collect_videos(root):
-
-    root = pathlib.Path(root)
-
+    root = pathlib.Path(root).resolve()
     videos = []
-
-    for path in root.rglob("*"):
-
+    for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-
         if path.suffix.lower() not in VIDEO_EXTS:
             continue
-
-        print(f"Scanning {path}")
-
+        click.echo(f"Scanning {path}", err=True)
         info = ffprobe(path)
-
         if info:
             videos.append(info)
-
     return videos
 
 
-def build_buckets(videos):
-
-    buckets = defaultdict(list)
-
-    for video in videos:
-
-        key = (
-            video["width"],
-            video["height"],
-            round(video["fps"], 1),
-            round(video["duration"])
-        )
-
-        buckets[key].append(video)
-
-    return buckets
+def candidate_pairs(videos, max_duration_diff):
+    ordered = sorted(videos, key=lambda video: video["duration"])
+    for index, first in enumerate(ordered):
+        next_index = index + 1
+        while next_index < len(ordered):
+            second = ordered[next_index]
+            if second["duration"] - first["duration"] > max_duration_diff:
+                break
+            yield first, second
+            next_index += 1
 
 
 def choose_keep(a, b):
-
     score_a = (
         a["width"] * a["height"],
         a["video_bitrate"],
@@ -235,35 +244,64 @@ def choose_keep(a, b):
     return a if score_a >= score_b else b
 
 
-class UnionFind:
+def duplicate_groups(videos, pairs):
+    video_by_path = {video["path"]: video for video in videos}
+    adjacency = defaultdict(set)
+    for pair in pairs:
+        path_a = pair["a"]["path"]
+        path_b = pair["b"]["path"]
+        adjacency[path_a].add(path_b)
+        adjacency[path_b].add(path_a)
 
-    def __init__(self):
-        self.parent = {}
+    groups = []
+    unvisited = set(adjacency)
+    while unvisited:
+        start = min(unvisited)
+        pending = [start]
+        component = set()
+        while pending:
+            path = pending.pop()
+            if path in component:
+                continue
+            component.add(path)
+            pending.extend(adjacency[path] - component)
+        unvisited -= component
+        groups.append([video_by_path[path] for path in sorted(component)])
 
-    def find(self, x):
+    return groups
 
-        if self.parent.setdefault(x, x) != x:
-            self.parent[x] = self.find(
-                self.parent[x]
-            )
 
-        return self.parent[x]
+def paths_matched_to(keep, group, pairs):
+    group_paths = {video["path"] for video in group}
+    matched_paths = set()
+    for pair in pairs:
+        path_a = pair["a"]["path"]
+        path_b = pair["b"]["path"]
+        if path_a == keep["path"] and path_b in group_paths:
+            matched_paths.add(path_b)
+        elif path_b == keep["path"] and path_a in group_paths:
+            matched_paths.add(path_a)
+    return matched_paths
 
-    def union(self, a, b):
 
-        ra = self.find(a)
-        rb = self.find(b)
+def render_remove_script(paths):
+    commands = [
+        f"rm -i -- {shlex.quote(path)}"
+        for path in sorted(paths)
+    ]
+    return "#!/bin/sh\nset -eu\n\n" + "\n".join(commands) + "\n"
 
-        if ra != rb:
-            self.parent[rb] = ra
+
+def write_remove_script(path, paths):
+    with pathlib.Path(path).open("x", encoding="utf-8") as output:
+        output.write(render_remove_script(paths))
 
 
 def format_size(size):
-
     return f"{size / (1024**2):.1f} MB"
 
 
-@click.command()
+@click.command(epilog="Requires ffmpeg and ffprobe on PATH.")
 @click.argument(
     "directory",
     type=click.Path(
@@ -288,12 +326,51 @@ def format_size(size):
     show_default=True,
     help="Maximum average 64-bit perceptual-hash distance."
 )
+@click.option(
+    "--remove-script",
+    type=click.Path(file_okay=True, dir_okay=False, path_type=pathlib.Path),
+    default=None,
+    help="Write an interactive removal script to a new file (never overwrites)."
+)
 def main(
     directory: pathlib.Path,
     max_duration_diff: float,
-    phash_distance_threshold: float
+    phash_distance_threshold: float,
+    remove_script: pathlib.Path | None
 ):
     """Find visually similar videos beneath DIRECTORY."""
+    if not math.isfinite(max_duration_diff):
+        raise click.BadParameter(
+            "must be a finite number",
+            param_hint="--max-duration-diff"
+        )
+    if not math.isfinite(phash_distance_threshold):
+        raise click.BadParameter(
+            "must be a finite number",
+            param_hint="--phash-distance-threshold"
+        )
+
+    if remove_script is not None:
+        if remove_script.exists():
+            raise click.BadParameter(
+                "file already exists; choose a new path",
+                param_hint="--remove-script"
+            )
+        if not remove_script.parent.is_dir():
+            raise click.BadParameter(
+                "parent directory does not exist",
+                param_hint="--remove-script"
+            )
+
+    missing_tools = [
+        executable for executable in ("ffprobe", "ffmpeg")
+        if shutil.which(executable) is None
+    ]
+    if missing_tools:
+        raise click.ClickException(
+            f"Required executable(s) not found on PATH: {', '.join(missing_tools)}"
+        )
+
     videos = collect_videos(directory)
 
     print()
@@ -302,73 +379,27 @@ def main(
     )
     print()
 
-    buckets = build_buckets(videos)
-
     cache = {}
-
-    uf = UnionFind()
-
     duplicate_pairs = []
 
-    for bucket in buckets.values():
+    for a, b in candidate_pairs(videos, max_duration_diff):
+        if a["path"] not in cache:
+            cache[a["path"]] = compute_video_hashes(a)
+        if b["path"] not in cache:
+            cache[b["path"]] = compute_video_hashes(b)
 
-        if len(bucket) < 2:
+        dist = average_hash_distance(cache[a["path"]], cache[b["path"]])
+        if dist is None or dist > phash_distance_threshold:
             continue
 
-        for a, b in combinations(bucket, 2):
+        duplicate_pairs.append({
+            "a": a,
+            "b": b,
+            "distance": dist,
+            "hash_agreement_percent": ((64 - dist) / 64) * 100
+        })
 
-            if abs(
-                a["duration"] -
-                b["duration"]
-            ) > max_duration_diff:
-                continue
-
-            if a["path"] not in cache:
-                cache[a["path"]] = \
-                    compute_video_hashes(a)
-
-            if b["path"] not in cache:
-                cache[b["path"]] = \
-                    compute_video_hashes(b)
-
-            dist = average_hash_distance(
-                cache[a["path"]],
-                cache[b["path"]]
-            )
-
-            if dist is None:
-                continue
-
-            if dist > phash_distance_threshold:
-                continue
-
-            similarity = (
-                (64 - dist) / 64
-            ) * 100
-
-            uf.union(
-                a["path"],
-                b["path"]
-            )
-
-            duplicate_pairs.append({
-                "a": a,
-                "b": b,
-                "similarity": similarity
-            })
-
-    groups = defaultdict(list)
-
-    for video in videos:
-
-        root = uf.find(video["path"])
-
-        groups[root].append(video)
-
-    dup_groups = [
-        g for g in groups.values()
-        if len(g) > 1
-    ]
+    dup_groups = duplicate_groups(videos, duplicate_pairs)
 
     print()
     print("=" * 80)
@@ -376,32 +407,24 @@ def main(
     print("=" * 80)
     print()
 
-    remove_script = []
+    remove_paths = set()
 
     for idx, group in enumerate(
         dup_groups,
         start=1
     ):
 
-        keep = sorted(
-            group,
-            key=lambda v: (
-                v["width"] * v["height"],
-                v["video_bitrate"],
-                v["file_size"]
-            ),
-            reverse=True
-        )[0]
+        keep = group[0]
+        for candidate in group[1:]:
+            keep = choose_keep(keep, candidate)
 
         print(
-            f"GROUP {idx}"
+            f"GROUP {idx} ({len(group)} files)"
         )
 
         print(
-            f"Keep: {keep['path']}"
+            f"Keep candidate (quality heuristic): {keep['path']}"
         )
-
-        print()
 
         for video in sorted(
             group,
@@ -422,29 +445,61 @@ def main(
                 f"{format_size(video['file_size'])}"
             )
 
-            if video["path"] != keep["path"]:
-                remove_script.append(
-                    f"rm -i '{video['path']}'"
-                )
+        print("  Confirmed matching pairs:")
+        group_paths = {video["path"] for video in group}
+        for pair in duplicate_pairs:
+            if (
+                pair["a"]["path"] not in group_paths
+                or pair["b"]["path"] not in group_paths
+            ):
+                continue
+            print(
+                f"    {pair['a']['path']} <-> {pair['b']['path']} "
+                f"(distance {pair['distance']:.1f}, "
+                f"hash-bit agreement {pair['hash_agreement_percent']:.1f}%)"
+            )
+
+        directly_matched = paths_matched_to(keep, group, duplicate_pairs)
+        for video in group:
+            if video["path"] != keep["path"] and video["path"] in directly_matched:
+                remove_paths.add(video["path"])
+        unmatched = [
+            video["path"] for video in group
+            if video["path"] != keep["path"]
+            and video["path"] not in directly_matched
+        ]
+        if unmatched:
+            print(
+                "  Manual review only (not directly matched to keep candidate):"
+            )
+            for path in sorted(unmatched):
+                print(f"    {path}")
 
         print()
         print("-" * 80)
         print()
 
-    with open(
-        "remove_candidates.sh",
-        "w"
-    ) as f:
-
-        f.write("#!/bin/bash\n\n")
-
-        for line in remove_script:
-            f.write(line + "\n")
-
-    print(
-        f"Wrote remove_candidates.sh "
-        f"with {len(remove_script)} candidates."
-    )
+    if remove_script is not None and remove_paths:
+        try:
+            write_remove_script(remove_script, remove_paths)
+        except FileExistsError:
+            raise click.ClickException(
+                f"Refusing to overwrite existing file: {remove_script}"
+            ) from None
+        except OSError as error:
+            raise click.ClickException(
+                f"Could not write removal script {remove_script}: {error}"
+            ) from error
+        click.echo(
+            f"Wrote {remove_script} with {len(remove_paths)} directly matched candidates."
+        )
+    elif remove_script is not None:
+        click.echo("No directly matched removal candidates; no script written.")
+    else:
+        click.echo(
+            f"Found {len(remove_paths)} directly matched removal candidates. "
+            "Use --remove-script PATH to write an interactive script."
+        )
 
 
 if __name__ == "__main__":
