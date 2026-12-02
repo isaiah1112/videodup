@@ -45,7 +45,7 @@ def ffprobe(path):
             "-v", "error",
             "-print_format", "json",
             "-show_entries",
-            "format=duration,size:stream=index,codec_type,width,height,"
+            "format=duration,size,bit_rate:stream=index,codec_type,width,height,"
             "r_frame_rate,avg_frame_rate,bit_rate,duration,disposition",
             str(path)
         ], timeout=FFPROBE_TIMEOUT_SECONDS)
@@ -104,6 +104,26 @@ def ffprobe(path):
         video_bitrate = int(video_stream.get("bit_rate") or 0)
     except (TypeError, ValueError):
         video_bitrate = 0
+    bitrate_is_estimated = video_bitrate <= 0
+    if bitrate_is_estimated:
+        try:
+            container_bitrate = int(format_info.get("bit_rate") or 0)
+        except (TypeError, ValueError):
+            container_bitrate = 0
+
+        audio_bitrates = []
+        for stream in data["streams"]:
+            if not isinstance(stream, dict) or stream.get("codec_type") != "audio":
+                continue
+            try:
+                audio_bitrates.append(int(stream.get("bit_rate") or 0))
+            except (TypeError, ValueError):
+                continue
+
+        if container_bitrate > 0:
+            video_bitrate = max(0, container_bitrate - sum(audio_bitrates))
+        if video_bitrate <= 0 and duration > 0:
+            video_bitrate = round(file_size * 8 / duration)
 
     if not math.isfinite(duration) or duration <= 0 or width <= 0 or height <= 0:
         click.echo(f"Skipping {path}: invalid duration or video dimensions.", err=True)
@@ -129,6 +149,7 @@ def ffprobe(path):
         "height": height,
         "fps": round(fps, 3),
         "video_bitrate": video_bitrate,
+        "video_bitrate_estimated": bitrate_is_estimated,
         "file_size": file_size,
         "video_stream_index": stream_index,
         "video_stream_ordinal": video_streams.index(video_stream)
@@ -266,6 +287,11 @@ def format_resolution(video):
 
 def format_size(size):
     return f"{size / (1024 ** 2):.2f} MB"
+
+
+def format_bitrate(video):
+    estimate_marker = "~" if video.get("video_bitrate_estimated", False) else ""
+    return f"{estimate_marker}{video['video_bitrate'] / 1_000_000:.2f} Mbps"
 
 
 def duplicate_groups(videos, pairs):
@@ -451,8 +477,8 @@ def main(
             click.echo(f"B: {pair['b']['path']}")
             click.echo(f"Suggested keep: {pair_keep['path']}")
             click.echo(
-                f"Bitrates: {pair['a']['video_bitrate'] / 1_000_000:.2f} Mbps "
-                f"vs {pair['b']['video_bitrate'] / 1_000_000:.2f} Mbps"
+                f"Bitrates: {format_bitrate(pair['a'])} "
+                f"vs {format_bitrate(pair['b'])}"
             )
             click.echo(
                 f"Resolution: {format_resolution(pair['a'])} "

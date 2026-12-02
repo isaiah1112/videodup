@@ -22,6 +22,7 @@ def video(path, duration=10.0, width=640, height=360, fps=30.0):
         "height": height,
         "fps": fps,
         "video_bitrate": 1_000_000,
+        "video_bitrate_estimated": False,
         "file_size": 1_000_000,
         "video_stream_index": 0,
         "video_stream_ordinal": 0
@@ -185,6 +186,65 @@ class VideoDupTests(unittest.TestCase):
             info = videodup.ffprobe(pathlib.Path("audio-first.wmv"))
 
         self.assertEqual(info["duration"], 1.8)
+
+    def test_ffprobe_estimates_missing_video_bitrate_from_container_and_audio(self):
+        payload = {
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "audio",
+                    "bit_rate": "128000"
+                },
+                {
+                    "index": 1,
+                    "codec_type": "video",
+                    "width": 640,
+                    "height": 360,
+                    "duration": "2.0"
+                }
+            ],
+            "format": {
+                "duration": "2.0",
+                "size": "100000",
+                "bit_rate": "528000"
+            }
+        }
+        result = subprocess.CompletedProcess(
+            args=["ffprobe"],
+            returncode=0,
+            stdout=json.dumps(payload),
+            stderr=""
+        )
+
+        with patch("videodup.run", return_value=result):
+            info = videodup.ffprobe(pathlib.Path("sample.wmv"))
+
+        self.assertEqual(info["video_bitrate"], 400000)
+        self.assertTrue(info["video_bitrate_estimated"])
+
+    def test_ffprobe_falls_back_to_average_file_bitrate(self):
+        payload = {
+            "streams": [{
+                "index": 0,
+                "codec_type": "video",
+                "width": 640,
+                "height": 360,
+                "duration": "2.0"
+            }],
+            "format": {"duration": "2.0", "size": "250000"}
+        }
+        result = subprocess.CompletedProcess(
+            args=["ffprobe"],
+            returncode=0,
+            stdout=json.dumps(payload),
+            stderr=""
+        )
+
+        with patch("videodup.run", return_value=result):
+            info = videodup.ffprobe(pathlib.Path("sample.wmv"))
+
+        self.assertEqual(info["video_bitrate"], 1_000_000)
+        self.assertTrue(info["video_bitrate_estimated"])
 
     def test_click_cli_help_and_existing_output_validation(self):
         runner = CliRunner()
