@@ -10,8 +10,8 @@ import tempfile
 from collections import defaultdict
 
 import click
-from PIL import Image
 import imagehash
+from PIL import Image
 
 VIDEO_EXTS = {
     ".mp4", ".mkv", ".avi", ".mov",
