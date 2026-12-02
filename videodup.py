@@ -68,27 +68,25 @@ def ffprobe(path):
         click.echo(f"Skipping {path}: ffprobe returned unexpected JSON.", err=True)
         return None
 
-    video_stream = next(
-        (
-            stream for stream in data.get("streams", [])
-            if isinstance(stream, dict)
-            and stream.get("codec_type") == "video"
-            and not (stream.get("disposition") or {}).get("attached_pic", 0)
-        ),
-        None
-    )
+    video_streams = [
+        stream for stream in data["streams"]
+        if isinstance(stream, dict)
+        and stream.get("codec_type") == "video"
+        and not (stream.get("disposition") or {}).get("attached_pic", 0)
+    ]
 
-    if not video_stream:
+    if not video_streams:
         click.echo(f"Skipping {path}: no video stream found.", err=True)
         return None
 
+    video_stream = video_streams[0]
     format_info = data.get("format")
     if not isinstance(format_info, dict):
         format_info = {}
     try:
-        duration_value = format_info.get("duration")
+        duration_value = video_stream.get("duration")
         if duration_value in (None, "", "N/A"):
-            duration_value = video_stream.get("duration")
+            duration_value = format_info.get("duration")
         duration = float(duration_value)
         width = int(video_stream["width"])
         height = int(video_stream["height"])
@@ -132,7 +130,8 @@ def ffprobe(path):
         "fps": round(fps, 3),
         "video_bitrate": video_bitrate,
         "file_size": file_size,
-        "video_stream_index": stream_index
+        "video_stream_index": stream_index,
+        "video_stream_ordinal": video_streams.index(video_stream)
     }
 
 
@@ -158,7 +157,7 @@ def compute_video_hashes(info):
             frame_path = pathlib.Path(tmp) / f"{index}.png"
             frame_paths.append(frame_path)
             command.extend([
-                "-map", f"{index}:{info['video_stream_index']}",
+                "-map", f"{index}:V:{info['video_stream_ordinal']}",
                 "-frames:v", "1",
                 str(frame_path)
             ])

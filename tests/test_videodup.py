@@ -21,7 +21,8 @@ def video(path, duration=10.0, width=640, height=360, fps=30.0):
         "fps": fps,
         "video_bitrate": 1_000_000,
         "file_size": 1_000_000,
-        "video_stream_index": 0
+        "video_stream_index": 0,
+        "video_stream_ordinal": 0
     }
 
 
@@ -130,8 +131,58 @@ class VideoDupTests(unittest.TestCase):
             info = videodup.ffprobe(pathlib.Path("movie.mp4"))
 
         self.assertEqual(info["video_stream_index"], 1)
+        self.assertEqual(info["video_stream_ordinal"], 0)
         self.assertEqual(info["width"], 1920)
         self.assertAlmostEqual(info["fps"], 23.976, places=3)
+
+    def test_frame_extraction_maps_video_ordinal_when_video_is_not_stream_zero(self):
+        info = video("audio-first.wmv")
+        info["video_stream_index"] = 1
+        result = subprocess.CompletedProcess(
+            args=["ffmpeg"],
+            returncode=1,
+            stdout="",
+            stderr="test extraction failure"
+        )
+
+        with patch("videodup.run", return_value=result) as run, patch(
+            "videodup.click.echo"
+        ):
+            videodup.compute_video_hashes(info)
+
+        command = run.call_args.args[0]
+        map_selectors = [
+            command[index + 1]
+            for index, value in enumerate(command[:-1])
+            if value == "-map"
+        ]
+        self.assertEqual(
+            map_selectors,
+            [f"{index}:V:0" for index in range(len(videodup.FRAME_POSITIONS))]
+        )
+
+    def test_ffprobe_uses_video_stream_duration_over_container_duration(self):
+        payload = {
+            "streams": [{
+                "index": 1,
+                "codec_type": "video",
+                "width": 64,
+                "height": 64,
+                "duration": "1.8"
+            }],
+            "format": {"duration": "2.092", "size": "1234"}
+        }
+        result = subprocess.CompletedProcess(
+            args=["ffprobe"],
+            returncode=0,
+            stdout=json.dumps(payload),
+            stderr=""
+        )
+
+        with patch("videodup.run", return_value=result):
+            info = videodup.ffprobe(pathlib.Path("audio-first.wmv"))
+
+        self.assertEqual(info["duration"], 1.8)
 
     def test_click_cli_help_and_existing_output_validation(self):
         runner = CliRunner()
