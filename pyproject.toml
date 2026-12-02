@@ -1,0 +1,21 @@
+[project]
+name = "videodup"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Jesse Almanrode", email = "jesse@almanrode.com" }
+]
+requires-python = ">=3.15"
+dependencies = [
+    "click>=8.5.1",
+    "imagehash>=4.3.2",
+    "pillow>=13.0.0",
+]
+
+[project.scripts]
+videodup = "videodup:main"
+
+[build-system]
+requires = ["uv_build>=0.13.11,<0.14.0"]
+build-backend = "uv_build"
