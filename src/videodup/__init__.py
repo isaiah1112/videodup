@@ -208,7 +208,7 @@ def collect_videos(root):
             continue
         if path.suffix.lower() not in VIDEO_EXTS:
             continue
-        click.echo(f"Scanning {path}", err=True)
+        click.echo(f"Scanning: {path}")
         info = ffprobe(path)
         if info:
             videos.append(info)
@@ -296,10 +296,6 @@ def write_remove_script(path, paths):
         output.write(render_remove_script(paths))
 
 
-def format_size(size):
-    return f"{size / (1024**2):.1f} MB"
-
-
 @click.command(epilog="Requires ffmpeg and ffprobe on PATH.")
 @click.argument(
     "directory",
@@ -372,11 +368,9 @@ def main(
 
     videos = collect_videos(directory)
 
-    print()
-    print(
-        f"Found {len(videos)} video files"
-    )
-    print()
+    click.echo()
+    click.echo("Building fingerprints...")
+    click.echo()
 
     cache = {}
     duplicate_pairs = []
@@ -400,11 +394,10 @@ def main(
 
     dup_groups = duplicate_groups(videos, duplicate_pairs)
 
-    print()
-    print("=" * 80)
-    print("POTENTIAL CONTENT DUPLICATE GROUPS")
-    print("=" * 80)
-    print()
+    click.echo("=" * 80)
+    click.echo("POTENTIAL CONTENT DUPLICATES")
+    click.echo("=" * 80)
+    click.echo()
 
     remove_paths = set()
 
@@ -417,34 +410,9 @@ def main(
         for candidate in group[1:]:
             keep = choose_keep(keep, candidate)
 
-        print(
-            f"GROUP {idx} ({len(group)} files)"
-        )
+        click.echo(f"GROUP {idx} ({len(group)} files)")
+        click.echo()
 
-        print(
-            f"Keep candidate (quality heuristic): {keep['path']}"
-        )
-
-        for video in sorted(
-            group,
-            key=lambda v: v["path"]
-        ):
-
-            print(
-                f"  {video['path']}"
-            )
-
-            print(
-                f"      bitrate: "
-                f"{video['video_bitrate']/1_000_000:.2f} Mbps"
-            )
-
-            print(
-                f"      size: "
-                f"{format_size(video['file_size'])}"
-            )
-
-        print("  Confirmed matching pairs:")
         group_paths = {video["path"] for video in group}
         for pair in duplicate_pairs:
             if (
@@ -452,11 +420,16 @@ def main(
                 or pair["b"]["path"] not in group_paths
             ):
                 continue
-            print(
-                f"    {pair['a']['path']} <-> {pair['b']['path']} "
-                f"(distance {pair['distance']:.1f}, "
-                f"hash-bit agreement {pair['hash_agreement_percent']:.1f}%)"
+            pair_keep = choose_keep(pair["a"], pair["b"])
+            click.echo(f"Similarity: {pair['hash_agreement_percent']:.2f}%")
+            click.echo(f"A: {pair['a']['path']}")
+            click.echo(f"B: {pair['b']['path']}")
+            click.echo(f"Suggested keep: {pair_keep['path']}")
+            click.echo(
+                f"Bitrates: {pair['a']['video_bitrate'] / 1_000_000:.2f} Mbps "
+                f"vs {pair['b']['video_bitrate'] / 1_000_000:.2f} Mbps"
             )
+            click.echo("-" * 80)
 
         directly_matched = paths_matched_to(keep, group, duplicate_pairs)
         for video in group:
@@ -468,15 +441,12 @@ def main(
             and video["path"] not in directly_matched
         ]
         if unmatched:
-            print(
+            click.echo(
                 "  Manual review only (not directly matched to keep candidate):"
             )
             for path in sorted(unmatched):
-                print(f"    {path}")
-
-        print()
-        print("-" * 80)
-        print()
+                click.echo(f"    {path}")
+        click.echo()
 
     if remove_script is not None and remove_paths:
         try:

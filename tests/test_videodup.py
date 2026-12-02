@@ -1,9 +1,11 @@
+import io
 import json
 import pathlib
 import shlex
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import imagehash
@@ -229,6 +231,41 @@ class VideoDupTests(unittest.TestCase):
 
             self.assertEqual(result.exit_code, 0, result.output)
             write_script.assert_not_called()
+
+    def test_duplicate_report_uses_group_and_pair_summary_format(self):
+        first = video("/videos/a.mp4")
+        second = video("/videos/b.mp4", width=1280)
+        hashes = [imagehash.hex_to_hash("0" * 16)] * len(
+            videodup.FRAME_POSITIONS
+        )
+        runner = CliRunner()
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("videodup.collect_videos", return_value=[first, second]), \
+                    patch("videodup.compute_video_hashes", return_value=hashes), \
+                    patch("videodup.shutil.which", return_value="/usr/bin/ffmpeg"):
+                result = runner.invoke(videodup.main, [directory])
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("Building fingerprints...", result.output)
+        self.assertIn("POTENTIAL CONTENT DUPLICATES", result.output)
+        self.assertIn("GROUP 1 (2 files)", result.output)
+        self.assertIn("Similarity: 100.00%", result.output)
+        self.assertIn("A: /videos/a.mp4", result.output)
+        self.assertIn("B: /videos/b.mp4", result.output)
+        self.assertIn("Suggested keep: /videos/b.mp4", result.output)
+        self.assertIn("Bitrates: 1.00 Mbps vs 1.00 Mbps", result.output)
+
+    def test_scanning_progress_has_colon_after_label(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "sample.mp4"
+            path.touch()
+            output = io.StringIO()
+            with patch("videodup.ffprobe", return_value=video(path)), \
+                    redirect_stdout(output):
+                videodup.collect_videos(directory)
+
+        self.assertIn(f"Scanning: {path.resolve()}", output.getvalue())
 
 
 if __name__ == "__main__":
