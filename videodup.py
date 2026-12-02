@@ -4,11 +4,11 @@ import json
 import os
 import pathlib
 import subprocess
-import sys
 import tempfile
 from collections import defaultdict
 from itertools import combinations
 
+import click
 from PIL import Image
 import imagehash
 
@@ -263,15 +263,38 @@ def format_size(size):
     return f"{size / (1024**2):.1f} MB"
 
 
-def main():
-
-    if len(sys.argv) != 2:
-        print(
-            "Usage: videodup.py DIRECTORY"
-        )
-        sys.exit(1)
-
-    videos = collect_videos(sys.argv[1])
+@click.command()
+@click.argument(
+    "directory",
+    type=click.Path(
+        exists=True,
+        file_okay=False,
+        dir_okay=True,
+        readable=True,
+        path_type=pathlib.Path
+    )
+)
+@click.option(
+    "--max-duration-diff",
+    type=click.FloatRange(min=0),
+    default=MAX_DURATION_DIFF,
+    show_default=True,
+    help="Maximum duration difference for candidate videos, in seconds."
+)
+@click.option(
+    "--phash-distance-threshold",
+    type=click.FloatRange(min=0, max=64),
+    default=PHASH_DISTANCE_THRESHOLD,
+    show_default=True,
+    help="Maximum average 64-bit perceptual-hash distance."
+)
+def main(
+    directory: pathlib.Path,
+    max_duration_diff: float,
+    phash_distance_threshold: float
+):
+    """Find visually similar videos beneath DIRECTORY."""
+    videos = collect_videos(directory)
 
     print()
     print(
@@ -297,7 +320,7 @@ def main():
             if abs(
                 a["duration"] -
                 b["duration"]
-            ) > MAX_DURATION_DIFF:
+            ) > max_duration_diff:
                 continue
 
             if a["path"] not in cache:
@@ -316,7 +339,7 @@ def main():
             if dist is None:
                 continue
 
-            if dist > PHASH_DISTANCE_THRESHOLD:
+            if dist > phash_distance_threshold:
                 continue
 
             similarity = (
