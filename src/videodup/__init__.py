@@ -7,11 +7,41 @@ import shutil
 import subprocess
 import tempfile
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any, TypedDict
 
 import click
 import imagehash
+from imagehash import ImageHash
 from PIL import Image
+
+
+class VideoInfo(TypedDict):
+    path: str
+    duration: float
+    width: int
+    height: int
+    video_codec: str | None
+    pixel_format: str | None
+    audio_stream_count: int
+    subtitle_stream_count: int
+    fps: float
+    video_bitrate: int
+    video_bitrate_estimated: bool
+    file_size: int
+    video_stream_index: int
+    video_stream_ordinal: int
+
+
+class DuplicatePair(TypedDict):
+    a: VideoInfo
+    b: VideoInfo
+    distance: float
+    comparable_samples: int
+    sample_distances: list[int | None]
+    hash_agreement_percent: float
+
 
 VIDEO_EXTS = {
     ".mp4", ".mkv", ".avi", ".mov",
@@ -28,7 +58,7 @@ FFPROBE_TIMEOUT_SECONDS = 30
 FFMPEG_TIMEOUT_SECONDS = 300
 
 
-def run(cmd, timeout):
+def run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
         capture_output=True,
@@ -38,8 +68,11 @@ def run(cmd, timeout):
     )
 
 
-def ffprobe(path, diagnostics: list[str] | None = None):
-    def report(message):
+def ffprobe(
+    path: pathlib.Path,
+    diagnostics: list[str] | None = None
+) -> VideoInfo | None:
+    def report(message: str) -> None:
         if diagnostics is None:
             click.echo(message, err=True)
         else:
@@ -51,9 +84,11 @@ def ffprobe(path, diagnostics: list[str] | None = None):
             "-v", "error",
             "-print_format", "json",
             "-show_entries",
-            "format=duration,size,bit_rate:stream=index,codec_type,width,height,"
-            "codec_name,pix_fmt,r_frame_rate,avg_frame_rate,bit_rate,duration,"
-            "disposition",
+            (
+                "format=duration,size,bit_rate:stream=index,codec_type,"
+                "width,height,codec_name,pix_fmt,r_frame_rate,avg_frame_rate,"
+                "bit_rate,duration,disposition"
+            ),
             str(path)
         ], timeout=FFPROBE_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
@@ -66,7 +101,7 @@ def ffprobe(path, diagnostics: list[str] | None = None):
         return None
 
     try:
-        data = json.loads(result.stdout)
+        data: Any = json.loads(result.stdout)
     except json.JSONDecodeError as error:
         report(f"Skipping {path}: invalid ffprobe JSON: {error}")
         return None
@@ -94,6 +129,8 @@ def ffprobe(path, diagnostics: list[str] | None = None):
         duration_value = video_stream.get("duration")
         if duration_value in (None, "", "N/A"):
             duration_value = format_info.get("duration")
+        if duration_value is None or duration_value in ("", "N/A"):
+            raise ValueError("missing duration")
         duration = float(duration_value)
         width = int(video_stream["width"])
         height = int(video_stream["height"])
@@ -173,14 +210,19 @@ def ffprobe(path, diagnostics: list[str] | None = None):
     }
 
 
-def _ffprobe_with_diagnostics(path):
+def _ffprobe_with_diagnostics(
+    path: pathlib.Path
+) -> tuple[VideoInfo | None, list[str]]:
     diagnostics = []
     info = ffprobe(path, diagnostics)
     return info, diagnostics
 
 
-def compute_video_hashes(info, diagnostics: list[str] | None = None):
-    def report(message):
+def compute_video_hashes(
+    info: VideoInfo,
+    diagnostics: list[str] | None = None
+) -> list[ImageHash | None]:
+    def report(message: str) -> None:
         if diagnostics is None:
             click.echo(message, err=True)
         else:
@@ -235,13 +277,18 @@ def compute_video_hashes(info, diagnostics: list[str] | None = None):
     return hashes
 
 
-def _hashes_with_diagnostics(info):
+def _hashes_with_diagnostics(
+    info: VideoInfo
+) -> tuple[str, list[ImageHash | None], list[str]]:
     diagnostics = []
     hashes = compute_video_hashes(info, diagnostics)
     return info["path"], hashes, diagnostics
 
 
-def hash_distances(hashes1, hashes2):
+def hash_distances(
+    hashes1: list[ImageHash | None],
+    hashes2: list[ImageHash | None]
+) -> list[int]:
     if not hashes1 or not hashes2:
         return []
 
@@ -252,18 +299,21 @@ def hash_distances(hashes1, hashes2):
     ]
 
 
-def average_hash_distance(hashes1, hashes2):
+def average_hash_distance(
+    hashes1: list[ImageHash | None],
+    hashes2: list[ImageHash | None]
+) -> float | None:
     distances = hash_distances(hashes1, hashes2)
     if len(distances) < MIN_COMPARABLE_FRAMES:
         return None
     return sum(distances) / len(distances)
 
 
-def collect_videos(root, workers=1):
+def collect_videos(root: pathlib.Path, workers: int = 1) -> list[VideoInfo]:
     root = pathlib.Path(root).resolve()
     paths = []
 
-    def report_walk_error(error):
+    def report_walk_error(error: OSError) -> None:
         click.echo(f"Could not scan {error.filename}: {error}", err=True)
 
     for current, directories, filenames in os.walk(
@@ -299,7 +349,10 @@ def collect_videos(root, workers=1):
     return videos
 
 
-def candidate_pairs(videos, max_duration_diff):
+def candidate_pairs(
+    videos: list[VideoInfo],
+    max_duration_diff: float
+) -> Iterator[tuple[VideoInfo, VideoInfo]]:
     ordered = sorted(videos, key=lambda video: video["duration"])
     for index, first in enumerate(ordered):
         next_index = index + 1
@@ -311,7 +364,10 @@ def candidate_pairs(videos, max_duration_diff):
             next_index += 1
 
 
-def candidate_videos(videos, max_duration_diff):
+def candidate_videos(
+    videos: list[VideoInfo],
+    max_duration_diff: float
+) -> list[VideoInfo]:
     ordered = sorted(videos, key=lambda video: video["duration"])
     duration_events = [0] * (len(ordered) + 1)
     selected = [False] * len(ordered)
@@ -338,7 +394,7 @@ def candidate_videos(videos, max_duration_diff):
     return [video for index, video in enumerate(ordered) if selected[index]]
 
 
-def keep_score(video):
+def keep_score(video: VideoInfo) -> tuple[int, int, int]:
     return (
         video["width"] * video["height"],
         video["video_bitrate"],
@@ -346,7 +402,10 @@ def keep_score(video):
     )
 
 
-def choose_keep_with_reason(a, b):
+def choose_keep_with_reason(
+    a: VideoInfo,
+    b: VideoInfo
+) -> tuple[VideoInfo, str]:
     labels = ("pixel count", "video bitrate", "file size")
     score_a = keep_score(a)
     score_b = keep_score(b)
@@ -357,11 +416,14 @@ def choose_keep_with_reason(a, b):
     return a, "metadata tied; first candidate retained"
 
 
-def choose_keep(a, b):
+def choose_keep(a: VideoInfo, b: VideoInfo) -> VideoInfo:
     return choose_keep_with_reason(a, b)[0]
 
 
-def format_sample_distances(hashes1, hashes2):
+def format_sample_distances(
+    hashes1: list[ImageHash | None],
+    hashes2: list[ImageHash | None]
+) -> str:
     samples = []
     for index, (hash1, hash2) in enumerate(zip(hashes1, hashes2), start=1):
         distance = "n/a" if hash1 is None or hash2 is None else str(hash1 - hash2)
@@ -369,7 +431,7 @@ def format_sample_distances(hashes1, hashes2):
     return ", ".join(samples)
 
 
-def format_resolution(video):
+def format_resolution(video: VideoInfo) -> str:
     width = video["width"]
     height = video["height"]
     if height <= 0:
@@ -390,16 +452,19 @@ def format_resolution(video):
     return f"{width}x{height}"
 
 
-def format_size(size):
+def format_size(size: int) -> str:
     return f"{size / (1024 ** 2):.2f} MB"
 
 
-def format_bitrate(video):
+def format_bitrate(video: VideoInfo) -> str:
     estimate_marker = "~" if video.get("video_bitrate_estimated", False) else ""
     return f"{estimate_marker}{video['video_bitrate'] / 1_000_000:.2f} Mbps"
 
 
-def duplicate_groups(videos, pairs):
+def duplicate_groups(
+    videos: list[VideoInfo],
+    pairs: list[DuplicatePair]
+) -> list[list[VideoInfo]]:
     video_by_path = {video["path"]: video for video in videos}
     adjacency = defaultdict(set)
     for pair in pairs:
@@ -426,7 +491,11 @@ def duplicate_groups(videos, pairs):
     return groups
 
 
-def paths_matched_to(keep, group, pairs):
+def paths_matched_to(
+    keep: VideoInfo,
+    group: list[VideoInfo],
+    pairs: list[DuplicatePair]
+) -> set[str]:
     group_paths = {video["path"] for video in group}
     matched_paths = set()
     for pair in pairs:
@@ -439,7 +508,7 @@ def paths_matched_to(keep, group, pairs):
     return matched_paths
 
 
-def render_remove_script(paths):
+def render_remove_script(paths: Iterable[str]) -> str:
     commands = [
         f"rm -i -- {shlex.quote(path)}"
         for path in sorted(paths)
@@ -447,7 +516,7 @@ def render_remove_script(paths):
     return "#!/bin/sh\nset -eu\n\n" + "\n".join(commands) + "\n"
 
 
-def write_remove_script(path, paths):
+def write_remove_script(path: pathlib.Path, paths: Iterable[str]) -> None:
     with pathlib.Path(path).open("x", encoding="utf-8") as output:
         output.write(render_remove_script(paths))
 
@@ -496,7 +565,7 @@ def main(
     phash_distance_threshold: float,
     workers: int,
     remove_script: pathlib.Path | None
-):
+) -> None:
     """Find visually similar videos beneath DIRECTORY."""
     if not math.isfinite(max_duration_diff):
         raise click.BadParameter(
@@ -555,7 +624,7 @@ def main(
             for message in diagnostics:
                 click.echo(message, err=True)
 
-    duplicate_pairs = []
+    duplicate_pairs: list[DuplicatePair] = []
 
     for a, b in candidate_pairs(videos, max_duration_diff):
         hashes_a = cache[a["path"]]

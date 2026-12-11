@@ -60,6 +60,8 @@ Run the unit and generated-media integration tests with the project environment:
 
 ```sh
 .venv/bin/pytest -v
+.venv/bin/ruff check src/videodup/
+.venv/bin/ty check src/videodup/
 ```
 
 The generated-media integration tests are skipped when FFmpeg tools are not
