@@ -311,10 +311,11 @@ def average_hash_distance(
 
 def collect_videos(root: pathlib.Path, workers: int = 1) -> list[VideoInfo]:
     root = pathlib.Path(root).resolve()
-    paths = []
+    paths: list[pathlib.Path] = []
+    diagnostics: list[str] = []
 
     def report_walk_error(error: OSError) -> None:
-        click.echo(f"Could not scan {error.filename}: {error}", err=True)
+        diagnostics.append(f"Could not scan {error.filename}: {error}")
 
     for current, directories, filenames in os.walk(
         root,
@@ -331,21 +332,38 @@ def collect_videos(root: pathlib.Path, workers: int = 1) -> list[VideoInfo]:
                 paths.append(path)
 
     paths.sort()
-    for path in paths:
-        click.echo(f"Scanning: {path}")
+    videos: list[VideoInfo] = []
+
+    def collect_results(
+        results: Iterable[tuple[VideoInfo | None, list[str]]]
+    ) -> None:
+        with click.progressbar(
+            results,
+            length=None,
+            label="Scanning videos",
+            width=30,
+            show_eta=False,
+            show_percent=False,
+            show_pos=True
+        ) as progress:
+            for info, file_diagnostics in progress:
+                diagnostics.extend(file_diagnostics)
+                if info:
+                    videos.append(info)
 
     if workers == 1:
-        results = [(ffprobe(path), []) for path in paths]
+        results = (_ffprobe_with_diagnostics(path) for path in paths)
+        collect_results(results)
     else:
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            results = list(executor.map(_ffprobe_with_diagnostics, paths))
+            results = (
+                result
+                for result in executor.map(_ffprobe_with_diagnostics, paths)
+            )
+            collect_results(results)
 
-    videos = []
-    for info, diagnostics in results:
-        for message in diagnostics:
-            click.echo(message, err=True)
-        if info:
-            videos.append(info)
+    for message in diagnostics:
+        click.echo(message, err=True)
     return videos
 
 
@@ -601,28 +619,40 @@ def main(
 
     videos = collect_videos(directory, workers)
 
-    click.echo()
-    click.echo("Building fingerprints...")
-    click.echo()
-
     possible_videos = candidate_videos(videos, max_duration_diff)
-    click.echo(
-        f"Fingerprinting {len(possible_videos)} candidate videos "
-        f"with {workers} worker(s)..."
-    )
-    if workers == 1:
-        cache = {
-            info["path"]: compute_video_hashes(info)
-            for info in possible_videos
-        }
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            hash_results = list(executor.map(_hashes_with_diagnostics, possible_videos))
-        cache = {}
-        for path, hashes, diagnostics in hash_results:
-            cache[path] = hashes
-            for message in diagnostics:
-                click.echo(message, err=True)
+    cache: dict[str, list[ImageHash | None]] = {}
+    diagnostics = []
+    with click.progressbar(
+        length=len(possible_videos),
+        label="Building fingerprints",
+        width=30,
+        show_eta=False,
+        show_percent=True,
+        show_pos=True
+    ) as progress:
+        if workers == 1:
+            for info in possible_videos:
+                file_diagnostics = []
+                cache[info["path"]] = compute_video_hashes(
+                    info,
+                    file_diagnostics
+                )
+                diagnostics.extend(file_diagnostics)
+                progress.update(1)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                hash_results = executor.map(
+                    _hashes_with_diagnostics,
+                    possible_videos
+                )
+                for path, hashes, file_diagnostics in hash_results:
+                    cache[path] = hashes
+                    diagnostics.extend(file_diagnostics)
+                    progress.update(1)
+
+    for message in diagnostics:
+        click.echo(message, err=True)
+    click.echo()
 
     duplicate_pairs: list[DuplicatePair] = []
 

@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 import imagehash
 from click.testing import CliRunner
@@ -346,15 +346,30 @@ class VideoDupTests(unittest.TestCase):
 
     def test_cli_does_not_create_removal_script_by_default(self):
         runner = CliRunner()
+        progress = MagicMock()
+        progress.__enter__.return_value = progress
+        progress.__exit__.return_value = False
         with tempfile.TemporaryDirectory() as directory:
             with patch("videodup.collect_videos", return_value=[]), patch(
                 "videodup.shutil.which",
                 return_value="/usr/bin/ffmpeg"
-            ), patch("videodup.write_remove_script") as write_script:
+            ), patch("videodup.write_remove_script") as write_script, patch(
+                "videodup.click.progressbar",
+                return_value=progress
+            ) as progressbar:
                 result = runner.invoke(videodup.main, [directory])
 
             self.assertEqual(result.exit_code, 0, result.output)
             write_script.assert_not_called()
+            progressbar.assert_called_once_with(
+                length=0,
+                label="Building fingerprints",
+                width=30,
+                show_eta=False,
+                show_percent=True,
+                show_pos=True
+            )
+            progress.update.assert_not_called()
 
     def test_duplicate_report_uses_group_and_pair_summary_format(self):
         first = video("/videos/a.mp4")
@@ -369,6 +384,9 @@ class VideoDupTests(unittest.TestCase):
             videodup.FRAME_POSITIONS
         )
         runner = CliRunner()
+        progress = MagicMock()
+        progress.__enter__.return_value = progress
+        progress.__exit__.return_value = False
 
         with tempfile.TemporaryDirectory() as directory:
             with patch("videodup.collect_videos", return_value=[first, second]), \
@@ -376,13 +394,24 @@ class VideoDupTests(unittest.TestCase):
                         "videodup.compute_video_hashes",
                         return_value=hashes
                     ) as hash_function, \
-                    patch("videodup.shutil.which", return_value="/usr/bin/ffmpeg"):
+                    patch("videodup.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                    patch(
+                        "videodup.click.progressbar",
+                        return_value=progress
+                    ) as progressbar:
                 result = runner.invoke(videodup.main, [directory])
 
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(hash_function.call_count, 2)
-        self.assertIn("Building fingerprints...", result.output)
-        self.assertIn("Fingerprinting 2 candidate videos with 2 worker(s)", result.output)
+        progressbar.assert_called_once_with(
+            length=2,
+            label="Building fingerprints",
+            width=30,
+            show_eta=False,
+            show_percent=True,
+            show_pos=True
+        )
+        self.assertEqual(progress.update.call_args_list, [call(1), call(1)])
         self.assertIn("POTENTIAL CONTENT DUPLICATES", result.output)
         self.assertIn("GROUP 1 (2 files)", result.output)
         self.assertIn("Group keep candidate: /videos/b.mp4", result.output)
@@ -406,16 +435,26 @@ class VideoDupTests(unittest.TestCase):
             "700x400"
         )
 
-    def test_scanning_progress_has_colon_after_label(self):
+    def test_scanning_progress_is_indeterminate_and_displays_label(self):
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / "sample.mp4"
             path.touch()
             output = io.StringIO()
             with patch("videodup.ffprobe", return_value=video(path)), \
+                    patch(
+                        "videodup.click.progressbar",
+                        wraps=videodup.click.progressbar
+                    ) as progressbar, \
                     redirect_stdout(output):
-                videodup.collect_videos(directory)
+                videos = videodup.collect_videos(directory)
 
-        self.assertIn(f"Scanning: {path.resolve()}", output.getvalue())
+        self.assertEqual(len(videos), 1)
+        self.assertIn("Scanning videos", output.getvalue())
+        self.assertNotIn("Scanning:", output.getvalue())
+        self.assertIsNone(progressbar.call_args.kwargs["length"])
+        self.assertFalse(progressbar.call_args.kwargs["show_eta"])
+        self.assertFalse(progressbar.call_args.kwargs["show_percent"])
+        self.assertTrue(progressbar.call_args.kwargs["show_pos"])
 
     def test_parallel_probe_diagnostics_follow_sorted_path_order(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -429,7 +468,8 @@ class VideoDupTests(unittest.TestCase):
                 return None
 
             with patch("videodup.ffprobe", side_effect=failing_probe), \
-                    redirect_stderr(error_output):
+                    redirect_stderr(error_output), \
+                    redirect_stdout(io.StringIO()):
                 videos = videodup.collect_videos(root, workers=2)
 
         self.assertEqual(videos, [])
