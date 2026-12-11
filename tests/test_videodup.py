@@ -5,7 +5,7 @@ import shlex
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 import imagehash
@@ -20,6 +20,10 @@ def video(path, duration=10.0, width=640, height=360, fps=30.0):
         "duration": duration,
         "width": width,
         "height": height,
+        "video_codec": "h264",
+        "pixel_format": "yuv420p",
+        "audio_stream_count": 0,
+        "subtitle_stream_count": 0,
         "fps": fps,
         "video_bitrate": 1_000_000,
         "video_bitrate_estimated": False,
@@ -52,6 +56,15 @@ class VideoDupTests(unittest.TestCase):
 
         self.assertIsNone(distance)
 
+    def test_hash_distances_preserve_each_comparable_sample(self):
+        zero = imagehash.hex_to_hash("0" * 16)
+        ones = imagehash.hex_to_hash("f" * 16)
+
+        self.assertEqual(
+            videodup.hash_distances([zero, None, ones], [zero, ones, zero]),
+            [0, 64]
+        )
+
     def test_duration_candidates_include_boundary_and_transcoded_sizes(self):
         first = video("first.mp4", duration=10.49, width=640, fps=24)
         second = video("second.mp4", duration=10.51, width=1280, fps=30)
@@ -65,6 +78,38 @@ class VideoDupTests(unittest.TestCase):
         self.assertEqual([(a["path"], b["path"]) for a, b in pairs], [
             ("first.mp4", "second.mp4")
         ])
+
+    def test_candidate_videos_only_includes_files_with_duration_neighbors(self):
+        first = video("first.mp4", duration=10)
+        second = video("second.mp4", duration=10.5)
+        isolated = video("isolated.mp4", duration=20)
+
+        self.assertEqual(
+            [item["path"] for item in videodup.candidate_videos(
+                [first, second, isolated],
+                max_duration_diff=1
+            )],
+            ["first.mp4", "second.mp4"]
+        )
+
+    def test_candidate_video_set_matches_all_duration_pairs(self):
+        videos = [
+            video("a.mp4", duration=1),
+            video("b.mp4", duration=1.9),
+            video("c.mp4", duration=2),
+            video("d.mp4", duration=2.1),
+            video("isolated.mp4", duration=10)
+        ]
+        expected = {
+            candidate["path"]
+            for pair in videodup.candidate_pairs(videos, max_duration_diff=1)
+            for candidate in pair
+        }
+
+        self.assertEqual(
+            {item["path"] for item in videodup.candidate_videos(videos, 1)},
+            expected
+        )
 
     def test_connected_group_does_not_make_transitive_removal_candidate(self):
         first = video("a.mp4")
@@ -118,6 +163,8 @@ class VideoDupTests(unittest.TestCase):
                     "height": 1080,
                     "avg_frame_rate": "24000/1001",
                     "r_frame_rate": "24/1",
+                    "codec_name": "h264",
+                    "pix_fmt": "yuv420p",
                     "disposition": {"attached_pic": 0}
                 }
             ],
@@ -136,6 +183,10 @@ class VideoDupTests(unittest.TestCase):
         self.assertEqual(info["video_stream_index"], 1)
         self.assertEqual(info["video_stream_ordinal"], 0)
         self.assertEqual(info["width"], 1920)
+        self.assertEqual(info["video_codec"], "h264")
+        self.assertEqual(info["pixel_format"], "yuv420p")
+        self.assertEqual(info["audio_stream_count"], 0)
+        self.assertEqual(info["subtitle_stream_count"], 0)
         self.assertAlmostEqual(info["fps"], 23.976, places=3)
 
     def test_frame_extraction_maps_video_ordinal_when_video_is_not_stream_zero(self):
@@ -196,6 +247,9 @@ class VideoDupTests(unittest.TestCase):
                     "bit_rate": "128000"
                 },
                 {
+                    "codec_type": "subtitle"
+                },
+                {
                     "index": 1,
                     "codec_type": "video",
                     "width": 640,
@@ -221,6 +275,8 @@ class VideoDupTests(unittest.TestCase):
 
         self.assertEqual(info["video_bitrate"], 400000)
         self.assertTrue(info["video_bitrate_estimated"])
+        self.assertEqual(info["audio_stream_count"], 1)
+        self.assertEqual(info["subtitle_stream_count"], 1)
 
     def test_ffprobe_falls_back_to_average_file_bitrate(self):
         payload = {
@@ -280,6 +336,14 @@ class VideoDupTests(unittest.TestCase):
                         self.assertEqual(result.exit_code, 2)
                         self.assertIn("finite number", result.output)
 
+    def test_click_cli_limits_worker_count(self):
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as directory:
+            result = runner.invoke(videodup.main, [directory, "--workers", "9"])
+
+        self.assertEqual(result.exit_code, 2)
+        self.assertIn("8", result.output)
+
     def test_cli_does_not_create_removal_script_by_default(self):
         runner = CliRunner()
         with tempfile.TemporaryDirectory() as directory:
@@ -308,20 +372,32 @@ class VideoDupTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             with patch("videodup.collect_videos", return_value=[first, second]), \
-                    patch("videodup.compute_video_hashes", return_value=hashes), \
+                    patch(
+                        "videodup.compute_video_hashes",
+                        return_value=hashes
+                    ) as hash_function, \
                     patch("videodup.shutil.which", return_value="/usr/bin/ffmpeg"):
                 result = runner.invoke(videodup.main, [directory])
 
         self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(hash_function.call_count, 2)
         self.assertIn("Building fingerprints...", result.output)
+        self.assertIn("Fingerprinting 2 candidate videos with 2 worker(s)", result.output)
         self.assertIn("POTENTIAL CONTENT DUPLICATES", result.output)
         self.assertIn("GROUP 1 (2 files)", result.output)
-        self.assertIn("Similarity: 100.00%", result.output)
+        self.assertIn("Group keep candidate: /videos/b.mp4", result.output)
+        self.assertIn(
+            "Hash agreement (heuristic; not a probability): 100.00% (5/5 samples)",
+            result.output
+        )
+        self.assertIn("Per-sample Hamming distances (sample:distance): 1:0, 2:0, 3:0, 4:0, 5:0", result.output)
         self.assertIn("A: /videos/a.mp4", result.output)
         self.assertIn("B: /videos/b.mp4", result.output)
-        self.assertIn("Suggested keep: /videos/b.mp4", result.output)
+        self.assertIn("Suggested keep: /videos/b.mp4 (higher pixel count)", result.output)
         self.assertIn("Bitrates: 1.00 Mbps vs 1.00 Mbps", result.output)
         self.assertIn("Resolution: 360p vs 720p", result.output)
+        self.assertIn("Video format: h264 / yuv420p vs h264 / yuv420p", result.output)
+        self.assertIn("Audio/subtitle tracks: 0/0 vs 0/0", result.output)
         self.assertIn("File Size: 2.00 MB vs 3.00 MB", result.output)
 
     def test_format_resolution_falls_back_to_dimensions_for_nonstandard_height(self):
@@ -340,6 +416,57 @@ class VideoDupTests(unittest.TestCase):
                 videodup.collect_videos(directory)
 
         self.assertIn(f"Scanning: {path.resolve()}", output.getvalue())
+
+    def test_parallel_probe_diagnostics_follow_sorted_path_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for name in ("b.mp4", "a.mp4"):
+                (root / name).touch()
+            error_output = io.StringIO()
+
+            def failing_probe(path, diagnostics=None):
+                diagnostics.append(f"problem: {path.name}")
+                return None
+
+            with patch("videodup.ffprobe", side_effect=failing_probe), \
+                    redirect_stderr(error_output):
+                videos = videodup.collect_videos(root, workers=2)
+
+        self.assertEqual(videos, [])
+        self.assertLess(
+            error_output.getvalue().index("problem: a.mp4"),
+            error_output.getvalue().index("problem: b.mp4")
+        )
+
+    def test_collect_videos_skips_symlinked_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            actual = root / "actual"
+            actual.mkdir()
+            target = actual / "movie.mp4"
+            target.touch()
+            linked_directory = root / "linked"
+            linked_file = root / "alias.mp4"
+            try:
+                linked_directory.symlink_to(actual, target_is_directory=True)
+                linked_file.symlink_to(target)
+            except (NotImplementedError, OSError):
+                self.skipTest("directory symlinks are unavailable")
+
+            with patch("videodup.ffprobe", return_value=video(target)) as probe:
+                videos = videodup.collect_videos(root)
+
+        self.assertEqual(len(videos), 2)
+        self.assertEqual(probe.call_count, 2)
+
+    def test_keep_choice_reports_first_deciding_metric(self):
+        lower = video("lower.mp4", width=640, height=360, fps=30)
+        higher = video("higher.mp4", width=1280, height=720, fps=30)
+
+        keep, reason = videodup.choose_keep_with_reason(lower, higher)
+
+        self.assertEqual(keep["path"], "higher.mp4")
+        self.assertEqual(reason, "higher pixel count")
 
 
 if __name__ == "__main__":

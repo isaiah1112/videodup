@@ -4,7 +4,33 @@ This roadmap is based on the current implementation in
 [`src/videodup/__init__.py`](src/videodup/__init__.py) and its unit tests in
 [`tests/test_videodup.py`](tests/test_videodup.py). It prioritizes trustworthy
 duplicate recommendations first, followed by measured performance improvements.
-It is a proposal only; no application code has been changed.
+Implementation notes and validation outcomes are recorded below.
+
+## Implementation status
+
+- Added generated-media precision/recall coverage for copies, resized
+  transcodes, visibly transformed clips, and clips with shared endpoints but a
+  different center, plus remux, VFR, short-clip, and timestamp-offset checks.
+  No threshold or aggregation default was changed: the labeled test set did
+  not justify changing matching behavior.
+- Added sample-by-sample Hamming distances and comparable-sample counts to the
+  report. The reported agreement score is explicitly identified as a heuristic,
+  not a probability.
+- Added video codec, pixel format, and audio/subtitle track counts to pair
+  details for manual preservation review. They do not silently alter the
+  existing keep ranking.
+- Added a repeatable seek-versus-decode-once benchmark at
+  [`benchmarks/benchmark_frame_extraction.py`](benchmarks/benchmark_frame_extraction.py).
+  Across repeated three-run benchmark invocations, medians ranged from
+  0.055–0.069s for seeks vs 0.053–0.065s for decode-once (8s), and
+  0.055–0.072s vs 0.055–0.073s (30s), with identical sampled pHashes. The
+  difference was too small and inconsistent to justify replacing seeks.
+- Added bounded, deterministic `--workers` parallelism (1–8, default 2) for
+  probing and fingerprinting; preserved caching so each candidate video is
+  fingerprinted once.
+- Reduced traversal memory by collecting only video paths, made directory
+  symlink behavior explicit, and added real-FFmpeg integration tests and usage
+  documentation.
 
 ## 1. Improve duplicate-match confidence
 
@@ -13,61 +39,59 @@ It is a proposal only; no application code has been changed.
 ### Why
 
 - Fingerprints come from five fixed points at 10%–90% of runtime
-  ([`compute_video_hashes`](src/videodup/__init__.py#L159)).
+  ([`compute_video_hashes`](src/videodup/__init__.py#L182)).
   Short edits, different cuts, title cards, black frames, or shared intros and
   outros can be missed or overrepresented by those samples.
 - Pair similarity is the average distance of comparable frames
-  ([`average_hash_distance`](src/videodup/__init__.py#L210)). A single
+  ([`average_hash_distance`](src/videodup/__init__.py#L255)). A single
   substantially different sample can be masked by several close samples.
 - A pair is considered a duplicate based on one configurable average-distance
-  threshold. The test suite checks matching and missing samples, but does not
-  establish precision and recall on actual media.
+  threshold. Synthetic controlled media can exercise known cases, but cannot
+  establish general precision and recall for real-world libraries.
 
-### Proposed work
+### Implemented and measured
 
-1. Build a small, labeled media corpus covering exact copies, remuxes,
-   re-encodes, resized videos, near-duplicates with edits, shared
-   intros/outros, variable-frame-rate media, and short/long clips.
-2. Measure false-positive and false-negative rates for the existing sampling
-   positions and threshold.
-3. If the corpus shows weaknesses, compare adaptive or scene-aware sampling
-   and robust per-frame aggregation against the current fixed samples and
-   arithmetic mean. Keep the minimum-comparable-frame guard.
-4. Preserve conservative removal behavior: do not infer that every member of
-   a connected duplicate group matches the best-quality file. The current code
-   only marks files directly matched to the selected keep candidate for the
-   interactive removal script; retain that safeguard.
+- Added a generated labeled-media corpus with exact copies, resized
+  transcodes, visibly changed content, and clips with shared endpoints but a
+  different center. The current defaults produced 100% precision and recall
+  on these controlled pairs.
+- Added generated-media checks for remuxing, VFR, short clips, and non-zero
+  timestamp offsets.
+- Did not alter threshold or aggregation defaults: the synthetic corpus did
+  not establish a need to change matching behavior. A larger representative
+  corpus should precede such a change.
+- Retained the conservative removal safeguard: only files directly matched to
+  the chosen keep candidate can be written to the interactive script.
 
 ### Validation
 
-- Add focused tests for the observed failure modes and boundary conditions.
-- Report precision/recall on the labeled corpus, and require no regression in
-  the agreed false-positive rate before changing defaults.
+- Generated-media precision/recall checks and minimum-comparable-frame tests
+  pass in `tests/test_ffmpeg_integration.py` and `tests/test_videodup.py`.
 
 ## 2. Benchmark and optimize frame extraction
 
-**Priority: High — likely the largest per-video cost.**
+**Priority: High — benchmarked; current strategy retained.**
 
 ### Why
 
 For each fingerprinted video, the code starts one `ffmpeg` process but opens
 the same file once per sample, with a separate input seek for each timestamp
-([`compute_video_hashes`](src/videodup/__init__.py#L159)). This may be efficient
+([`compute_video_hashes`](src/videodup/__init__.py#L182)). This may be efficient
 for some formats because it seeks near each sample, but can also incur repeated
 open/seek/decode overhead. The best strategy depends on codec, duration,
 storage, and seekability.
 
-### Proposed work
+### Implemented and measured
 
-1. Measure elapsed time and failure rate for frame extraction on representative
-   codecs, file sizes, local/network storage, and durations.
-2. Benchmark the current multi-input seek strategy against alternatives such
-   as decoding once and selecting frames, or grouping nearby seeks. Compare
-   both speed and the actual sampled frames; do not trade away timestamp
-   correctness for a faster command.
-3. Keep the best measured strategy, and make extraction performance
-   reproducible with a small benchmark corpus rather than assumptions about
-   FFmpeg behavior.
+- Added a reproducible seek-versus-decode-once benchmark script. On generated
+  8s and 30s MPEG-4 clips, repeated three-run medians ranged from 0.055–0.069s
+  for seeks vs 0.053–0.065s for decode-once (8s), and 0.055–0.072s vs
+  0.055–0.073s (30s), with identical sampled pHashes.
+- The small, inconsistent difference does not justify replacing the seek
+  approach: decode-once processes the entire clip and could regress long
+  videos. The application therefore retains its current extraction strategy.
+- The benchmark accepts other available encoders and clip durations; network
+  storage and a broader codec corpus remain useful future measurements.
 
 ### Validation
 
@@ -77,103 +101,71 @@ storage, and seekability.
 
 ## 3. Add bounded parallelism for probing and hashing
 
-**Priority: Medium — pursue after establishing a baseline.**
+**Priority: Medium — implemented with a bounded default.**
 
 ### Why
 
-`collect_videos` probes files sequentially, and the CLI computes fingerprints
-sequentially as candidate pairs are visited
-([`collect_videos`](src/videodup/__init__.py#L224), [`main`](src/videodup/__init__.py#L350)).
-Large libraries can spend substantial time waiting on independent FFmpeg
-processes. Hashes are cached during a run, so each participating video is
-fingerprinted at most once; preserve that property.
+The CLI now runs independent probing and fingerprinting through a bounded
+worker pool. Concurrent FFmpeg processes can still contend for CPU, memory, or
+storage, so the worker limit remains user-controlled.
 
-### Proposed work
+### Implemented
 
-1. Profile time spent in filesystem traversal, `ffprobe`, frame extraction,
-   hashing, and pair comparisons to identify the actual bottleneck.
-2. If subprocess work dominates, add a configurable or conservative bounded
-   worker limit for independent probes and fingerprints. Avoid launching one
-   FFmpeg process per pair: work should remain deduplicated per video.
-3. Keep output deterministic, cap concurrent disk/CPU use, and surface
-   per-file failures rather than losing them in worker results.
-4. Consider persistent fingerprint caching only if repeated-run profiling
-   justifies it. Cache invalidation must account for file changes and the
-   fingerprint configuration (including FFmpeg/hash behavior).
+- Added `--workers` (1–8, default 2); one worker selects the sequential path.
+- Candidate videos are fingerprinted once per run, even when they appear in
+  many candidate pairs. Pair and diagnostic output stays deterministic.
+- Deferred persistent caching because the current benchmark does not establish
+  that repeat-run savings justify cache invalidation complexity.
 
 ### Validation
 
-- Compare sequential and bounded runs on the same corpus for identical
-  duplicate pairs and recommendations.
-- Measure wall-clock improvement, peak resource use, and behavior when a
-  subprocess fails or times out.
+- Unit tests cover bounded worker validation, deterministic parallel
+  diagnostics, and one fingerprint per candidate video.
 
 ## 4. Make similarity and keep recommendations more explainable
 
-**Priority: Medium — improve user trust before adding automation.**
+**Priority: Medium — implemented without changing the keep ranking.**
 
 ### Why
 
-The report presents the complement of an average 64-bit hash distance as
-“Similarity” and chooses a keep candidate lexicographically by resolution,
-bitrate, then file size
-([`choose_keep`](src/videodup/__init__.py#L251), [`main`](src/videodup/__init__.py#L350)).
-That score is only a heuristic: estimated bitrates are marked, but codec,
-frame rate, bit depth, audio/subtitle streams, and other quality or
-preservation considerations are not part of the decision.
+The percentage is a hash-distance-derived heuristic, not a calibrated
+probability. Keep selection remains lexicographic by pixel count, bitrate, and
+file size; codec and stream-retention details should inform manual review.
 
-### Proposed work
+### Implemented
 
-- Label the current percentage as a hash-distance-derived score, or report
-  per-sample distances and the number of comparable samples so users do not
-  mistake it for a calibrated probability.
-- Explain the keep-selection criteria and clearly distinguish measured from
-  estimated metadata.
-- Evaluate additional stream/quality metadata before changing the keep
-  heuristic. Keep the result as a suggestion requiring review; do not make
-  deletion automatic.
-
-### Validation
-
-- Add report tests for missing samples and estimated metadata.
-- Check recommendations against labeled examples where resolution, bitrate,
-  or retained streams disagree, and document the intended tie-breaking policy.
+- Reports now identify the hash score as a heuristic, include comparable
+  sample counts and per-sample distances, and explain the first metric that
+  decided each pair's keep candidate.
+- Added codec, pixel format, and audio/subtitle track counts for manual review.
+  These fields do not silently change the ranking, and bitrate estimates keep
+  their `~` marker.
+- Removal remains opt-in and interactive; no automatic deletion was added.
 
 ## 5. Improve large-library operability and media coverage
 
-**Priority: Lower — address after core matching and throughput.**
+**Priority: Lower — implemented after the core work.**
 
 ### Why
 
-The scanner sorts and materializes every descendant path before filtering
-([`collect_videos`](src/videodup/__init__.py#L224)). This can consume
-unnecessary memory in very large directory trees. Current tests primarily
-mock `ffprobe`/FFmpeg and validate individual logic, rather than exercising
-real media end to end. The project README is currently empty.
+The scanner now filters during tree traversal and sorts only video paths,
+rather than materializing all descendant paths. It still retains video paths
+and probed metadata for the run, which is needed for candidate comparison.
 
-### Proposed work
+### Implemented
 
-- Profile traversal memory and time on large trees; if material, filter during
-  traversal and preserve deterministic result ordering where user-visible.
-- Specify how symbolic links and unreadable files should be handled, then add
-  tests for that behavior.
-- Add a concise README covering installation, FFmpeg/FFprobe requirements,
-  usage, matching limitations, and the interactive removal-script safeguard.
-- Add a small end-to-end test using generated or checked-in redistributable
-  media fixtures, while keeping most unit tests independent of FFmpeg.
+- Directory symlinks are not traversed; symlinks to regular video files are
+  included. Unreadable/invalid media and traversal errors are reported.
+- Added real-FFmpeg generated-media tests and README usage/limitations/
+  safeguard documentation.
+- Integration tests verify the removal script is review-only and media files
+  remain intact.
 
-### Validation
+## Implementation order followed
 
-- Measure scan time and peak memory on a synthetic large tree.
-- Run the end-to-end test with the supported FFmpeg environment and verify
-  that the CLI reports duplicates without deleting files.
-
-## Suggested implementation order
-
-1. Establish the labeled-media accuracy baseline and address any high-impact
-   false matches or misses.
-2. Benchmark frame extraction, then select an extraction strategy based on
-   measured accuracy and runtime.
-3. Add bounded concurrency if profiling shows subprocess time dominates.
-4. Improve report semantics and keep-candidate explanations.
-5. Address large-tree behavior, integration coverage, and user documentation.
+1. Establish media-match confidence and conservatively preserve existing
+   thresholds.
+2. Benchmark frame extraction before changing FFmpeg sampling strategy.
+3. Add bounded, deterministic parallelism.
+4. Explain pair confidence and keep-candidate metadata.
+5. Improve traversal behavior, integration coverage, and user documentation.
