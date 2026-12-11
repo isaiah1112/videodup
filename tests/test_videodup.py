@@ -1,7 +1,6 @@
 import io
 import json
 import pathlib
-import shlex
 import subprocess
 import tempfile
 import unittest
@@ -111,7 +110,7 @@ class VideoDupTests(unittest.TestCase):
             expected
         )
 
-    def test_connected_group_does_not_make_transitive_removal_candidate(self):
+    def test_removal_candidates_include_transitive_group_members(self):
         first = video("a.mp4")
         second = video("b.mp4")
         third = video("c.mp4")
@@ -128,23 +127,34 @@ class VideoDupTests(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         self.assertEqual(len(groups[0]), 3)
         self.assertEqual(
-            videodup.paths_matched_to(first, groups[0], pairs),
-            {"b.mp4"}
+            videodup.removal_candidates(groups[0], first),
+            ["b.mp4", "c.mp4"]
         )
 
-    def test_remove_script_quotes_paths_and_refuses_overwrite(self):
-        path = "/tmp/video's ; name.mp4"
-        script = videodup.render_remove_script([path])
-        command = script.splitlines()[3]
-
-        self.assertEqual(shlex.split(command), ["rm", "-i", "--", path])
-
+    def test_remove_duplicate_files_removes_paths_in_stable_order(self):
         with tempfile.TemporaryDirectory() as directory:
-            target = pathlib.Path(directory) / "existing.sh"
-            target.write_text("keep this", encoding="utf-8")
-            with self.assertRaises(FileExistsError):
-                videodup.write_remove_script(target, [path])
-            self.assertEqual(target.read_text(encoding="utf-8"), "keep this")
+            first = pathlib.Path(directory) / "a.mp4"
+            second = pathlib.Path(directory) / "b.mp4"
+            first.touch()
+            second.touch()
+
+            removed = videodup.remove_duplicate_files([str(second), str(first)])
+
+        self.assertEqual(removed, 2)
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
+
+    def test_remove_duplicate_files_reports_partial_failure(self):
+        with patch(
+            "videodup.os.remove",
+            side_effect=[None, PermissionError("permission denied")]
+        ) as remove:
+            with self.assertRaises(videodup.click.ClickException) as error:
+                videodup.remove_duplicate_files(["a.mp4", "b.mp4"])
+
+        self.assertEqual(remove.call_args_list, [call("a.mp4"), call("b.mp4")])
+        self.assertIn("Removed 1 duplicate file(s)", str(error.exception))
+        self.assertIn("b.mp4", str(error.exception))
 
     def test_ffprobe_ignores_attached_picture_and_uses_average_rate(self):
         payload = {
@@ -302,20 +312,20 @@ class VideoDupTests(unittest.TestCase):
         self.assertEqual(info["video_bitrate"], 1_000_000)
         self.assertTrue(info["video_bitrate_estimated"])
 
-    def test_click_cli_help_and_existing_output_validation(self):
+    def test_click_cli_help_and_removal_script_option_is_not_supported(self):
         runner = CliRunner()
-        self.assertEqual(runner.invoke(videodup.main, ["--help"]).exit_code, 0)
+        help_result = runner.invoke(videodup.main, ["--help"])
+        self.assertEqual(help_result.exit_code, 0)
+        self.assertIn("--remove-duplicates", help_result.output)
 
         with tempfile.TemporaryDirectory() as directory:
-            output = pathlib.Path(directory) / "existing.sh"
-            output.write_text("", encoding="utf-8")
             result = runner.invoke(
                 videodup.main,
-                [directory, "--remove-script", str(output)]
+                [directory, "--remove-script", "review-removals.sh"]
             )
 
         self.assertEqual(result.exit_code, 2)
-        self.assertIn("already exists", result.output)
+        self.assertIn("No such option", result.output)
 
     def test_click_cli_rejects_non_finite_thresholds(self):
         runner = CliRunner()
@@ -344,7 +354,7 @@ class VideoDupTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 2)
         self.assertIn("8", result.output)
 
-    def test_cli_does_not_create_removal_script_by_default(self):
+    def test_cli_does_not_remove_duplicate_files_by_default(self):
         runner = CliRunner()
         progress = MagicMock()
         progress.__enter__.return_value = progress
@@ -353,14 +363,15 @@ class VideoDupTests(unittest.TestCase):
             with patch("videodup.collect_videos", return_value=[]), patch(
                 "videodup.shutil.which",
                 return_value="/usr/bin/ffmpeg"
-            ), patch("videodup.write_remove_script") as write_script, patch(
+            ), patch("videodup.os.remove") as remove, patch(
                 "videodup.click.progressbar",
                 return_value=progress
             ) as progressbar:
                 result = runner.invoke(videodup.main, [directory])
 
             self.assertEqual(result.exit_code, 0, result.output)
-            write_script.assert_not_called()
+            self.assertIn("No potential duplicate groups found.", result.output)
+            remove.assert_not_called()
             progressbar.assert_called_once_with(
                 length=0,
                 label="Building fingerprints",
@@ -398,10 +409,16 @@ class VideoDupTests(unittest.TestCase):
                     patch(
                         "videodup.click.progressbar",
                         return_value=progress
-                    ) as progressbar:
+                    ) as progressbar, \
+                    patch("videodup.os.remove") as remove:
                 result = runner.invoke(videodup.main, [directory])
 
         self.assertEqual(result.exit_code, 0, result.output)
+        remove.assert_not_called()
+        self.assertIn(
+            "Use --remove-duplicates to remove them after confirmation.",
+            result.output
+        )
         self.assertEqual(hash_function.call_count, 2)
         progressbar.assert_called_once_with(
             length=2,
@@ -428,6 +445,88 @@ class VideoDupTests(unittest.TestCase):
         self.assertIn("Video format: h264 / yuv420p vs h264 / yuv420p", result.output)
         self.assertIn("Audio/subtitle tracks: 0/0 vs 0/0", result.output)
         self.assertIn("File Size: 2.00 MB vs 3.00 MB", result.output)
+
+    def test_remove_duplicates_declines_by_default(self):
+        first = video("/videos/a.mp4")
+        second = video("/videos/b.mp4")
+        hashes = [imagehash.hex_to_hash("0" * 16)] * len(
+            videodup.FRAME_POSITIONS
+        )
+        runner = CliRunner()
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch(
+                "videodup.collect_videos",
+                return_value=[first, second]
+            ), patch(
+                "videodup.compute_video_hashes",
+                return_value=hashes
+            ), patch(
+                "videodup.shutil.which",
+                return_value="/usr/bin/ffmpeg"
+            ), patch("videodup.os.remove") as remove:
+                result = runner.invoke(
+                    videodup.main,
+                    [directory, "--workers", "1", "--remove-duplicates"],
+                    input="\n"
+                )
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("Files selected for removal:", result.output)
+        self.assertIn("Permanently remove these 1 file(s)?", result.output)
+        self.assertIn("No files were removed.", result.output)
+        remove.assert_not_called()
+
+    def test_remove_duplicates_keeps_only_group_candidate_after_confirmation(self):
+        first = video("/videos/a.mp4")
+        second = video("/videos/b.mp4")
+        third = video("/videos/c.mp4")
+        hashes_by_path = {
+            first["path"]: [
+                imagehash.hex_to_hash("0" * 16)
+            ] * len(videodup.FRAME_POSITIONS),
+            second["path"]: [
+                imagehash.hex_to_hash("0" * 14 + "ff")
+            ] * len(videodup.FRAME_POSITIONS),
+            third["path"]: [
+                imagehash.hex_to_hash("0" * 12 + "ffff")
+            ] * len(videodup.FRAME_POSITIONS)
+        }
+        runner = CliRunner()
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch(
+                "videodup.collect_videos",
+                return_value=[first, second, third]
+            ), patch(
+                "videodup.compute_video_hashes",
+                side_effect=lambda info, diagnostics: hashes_by_path[info["path"]]
+            ), patch(
+                "videodup.shutil.which",
+                return_value="/usr/bin/ffmpeg"
+            ), patch("videodup.os.remove") as remove:
+                result = runner.invoke(
+                    videodup.main,
+                    [
+                        directory,
+                        "--workers", "1",
+                        "--phash-distance-threshold", "8",
+                        "--remove-duplicates"
+                    ],
+                    input="y\n"
+                )
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("GROUP 1 (3 files)", result.output)
+        self.assertIn("Group keep candidate: /videos/a.mp4", result.output)
+        self.assertIn("  /videos/b.mp4", result.output)
+        self.assertIn("  /videos/c.mp4", result.output)
+        self.assertNotIn("  /videos/a.mp4", result.output)
+        self.assertEqual(
+            remove.call_args_list,
+            [call("/videos/b.mp4"), call("/videos/c.mp4")]
+        )
+        self.assertIn("Removed 2 duplicate file(s).", result.output)
 
     def test_format_resolution_falls_back_to_dimensions_for_nonstandard_height(self):
         self.assertEqual(

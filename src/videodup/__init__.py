@@ -2,7 +2,6 @@ import json
 import math
 import os
 import pathlib
-import shlex
 import shutil
 import subprocess
 import tempfile
@@ -509,34 +508,26 @@ def duplicate_groups(
     return groups
 
 
-def paths_matched_to(
-    keep: VideoInfo,
-    group: list[VideoInfo],
-    pairs: list[DuplicatePair]
-) -> set[str]:
-    group_paths = {video["path"] for video in group}
-    matched_paths = set()
-    for pair in pairs:
-        path_a = pair["a"]["path"]
-        path_b = pair["b"]["path"]
-        if path_a == keep["path"] and path_b in group_paths:
-            matched_paths.add(path_b)
-        elif path_b == keep["path"] and path_a in group_paths:
-            matched_paths.add(path_a)
-    return matched_paths
+def removal_candidates(group: list[VideoInfo], keep: VideoInfo) -> list[str]:
+    return sorted(
+        video["path"]
+        for video in group
+        if video["path"] != keep["path"]
+    )
 
 
-def render_remove_script(paths: Iterable[str]) -> str:
-    commands = [
-        f"rm -i -- {shlex.quote(path)}"
-        for path in sorted(paths)
-    ]
-    return "#!/bin/sh\nset -eu\n\n" + "\n".join(commands) + "\n"
-
-
-def write_remove_script(path: pathlib.Path, paths: Iterable[str]) -> None:
-    with pathlib.Path(path).open("x", encoding="utf-8") as output:
-        output.write(render_remove_script(paths))
+def remove_duplicate_files(paths: Iterable[str]) -> int:
+    removed = 0
+    for path in sorted(paths):
+        try:
+            os.remove(path)
+        except OSError as error:
+            raise click.ClickException(
+                f"Removed {removed} duplicate file(s) before failing to remove "
+                f"{path}: {error}"
+            ) from error
+        removed += 1
+    return removed
 
 
 @click.command(epilog="Requires ffmpeg and ffprobe on PATH.")
@@ -572,17 +563,16 @@ def write_remove_script(path: pathlib.Path, paths: Iterable[str]) -> None:
     help="Maximum concurrent ffprobe and ffmpeg jobs (1 disables parallel work)."
 )
 @click.option(
-    "--remove-script",
-    type=click.Path(file_okay=True, dir_okay=False, path_type=pathlib.Path),
-    default=None,
-    help="Write an interactive removal script to a new file (never overwrites)."
+    "--remove-duplicates",
+    is_flag=True,
+    help="Permanently remove non-keep files after displaying candidates and asking."
 )
 def main(
     directory: pathlib.Path,
     max_duration_diff: float,
     phash_distance_threshold: float,
     workers: int,
-    remove_script: pathlib.Path | None
+    remove_duplicates: bool
 ) -> None:
     """Find visually similar videos beneath DIRECTORY."""
     if not math.isfinite(max_duration_diff):
@@ -595,18 +585,6 @@ def main(
             "must be a finite number",
             param_hint="--phash-distance-threshold"
         )
-
-    if remove_script is not None:
-        if remove_script.exists():
-            raise click.BadParameter(
-                "file already exists; choose a new path",
-                param_hint="--remove-script"
-            )
-        if not remove_script.parent.is_dir():
-            raise click.BadParameter(
-                "parent directory does not exist",
-                param_hint="--remove-script"
-            )
 
     missing_tools = [
         executable for executable in ("ffprobe", "ffmpeg")
@@ -686,7 +664,7 @@ def main(
     click.echo("=" * 80)
     click.echo()
 
-    remove_paths = set()
+    remove_paths: set[str] = set()
 
     for idx, group in enumerate(
         dup_groups,
@@ -754,44 +732,33 @@ def main(
             )
             click.echo("-" * 80)
 
-        directly_matched = paths_matched_to(keep, group, duplicate_pairs)
-        for video in group:
-            if video["path"] != keep["path"] and video["path"] in directly_matched:
-                remove_paths.add(video["path"])
-        unmatched = [
-            video["path"] for video in group
-            if video["path"] != keep["path"]
-            and video["path"] not in directly_matched
-        ]
-        if unmatched:
-            click.echo(
-                "  Manual review only (not directly matched to keep candidate):"
-            )
-            for path in sorted(unmatched):
-                click.echo(f"    {path}")
+        remove_paths.update(removal_candidates(group, keep))
         click.echo()
 
-    if remove_script is not None and remove_paths:
-        try:
-            write_remove_script(remove_script, remove_paths)
-        except FileExistsError:
-            raise click.ClickException(
-                f"Refusing to overwrite existing file: {remove_script}"
-            ) from None
-        except OSError as error:
-            raise click.ClickException(
-                f"Could not write removal script {remove_script}: {error}"
-            ) from error
+    if remove_duplicates:
+        if not remove_paths:
+            click.echo("No duplicate files to remove.")
+            return
+
+        click.echo("Files selected for removal:")
+        for path in sorted(remove_paths):
+            click.echo(f"  {path}")
+        if not click.confirm(
+            f"Permanently remove these {len(remove_paths)} file(s)?",
+            default=False
+        ):
+            click.echo("No files were removed.")
+            return
+
+        removed = remove_duplicate_files(remove_paths)
+        click.echo(f"Removed {removed} duplicate file(s).")
+    elif remove_paths:
         click.echo(
-            f"Wrote {remove_script} with {len(remove_paths)} directly matched candidates."
+            f"Found {len(remove_paths)} non-keep duplicate file(s). "
+            "Use --remove-duplicates to remove them after confirmation."
         )
-    elif remove_script is not None:
-        click.echo("No directly matched removal candidates; no script written.")
     else:
-        click.echo(
-            f"Found {len(remove_paths)} directly matched removal candidates. "
-            "Use --remove-script PATH to write an interactive script."
-        )
+        click.echo("No potential duplicate groups found.")
 
 
 if __name__ == "__main__":

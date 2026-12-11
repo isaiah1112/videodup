@@ -60,8 +60,9 @@ Implementation notes and validation outcomes are recorded below.
 - Did not alter threshold or aggregation defaults: the synthetic corpus did
   not establish a need to change matching behavior. A larger representative
   corpus should precede such a change.
-- Retained the conservative removal safeguard: only files directly matched to
-  the chosen keep candidate can be written to the interactive script.
+- Actual deletion is opt-in and requires a default-no confirmation after all
+  selected paths are displayed. Confirming removes every non-keep member of
+  each connected duplicate group, including transitive members.
 
 ### Validation
 
@@ -140,7 +141,8 @@ file size; codec and stream-retention details should inform manual review.
 - Added codec, pixel format, and audio/subtitle track counts for manual review.
   These fields do not silently change the ranking, and bitrate estimates keep
   their `~` marker.
-- Removal remains opt-in and interactive; no automatic deletion was added.
+- Deletion is opt-in and default-no; the exact candidate paths are displayed
+  before confirmation because the similarity groups are heuristic.
 
 ## 5. Improve large-library operability and media coverage
 
@@ -158,8 +160,9 @@ and probed metadata for the run, which is needed for candidate comparison.
   included. Unreadable/invalid media and traversal errors are reported.
 - Added real-FFmpeg generated-media tests and README usage/limitations/
   safeguard documentation.
-- Integration tests verify the removal script is review-only and media files
-  remain intact.
+- Unit and FFmpeg integration tests verify default-no confirmation, removal
+  of non-keep group members, and preservation of the keep candidate and
+  unrelated media.
 
 ## Implementation order followed
 

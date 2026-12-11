@@ -117,10 +117,10 @@ class FFmpegIntegrationTests(unittest.TestCase):
         self.assertEqual(len(detected & expected) / len(detected), 1.0)
         self.assertEqual(len(detected & expected) / len(expected), 1.0)
 
-    def test_cli_writes_review_only_removal_script_and_preserves_media(self):
-        output = self.root / "remove.sh"
+    def test_cli_removes_confirmed_non_keep_files_and_preserves_other_media(self):
         library = self.root / "library"
         library.mkdir()
+        library_files = []
         for path in (
             self.original,
             self.copy,
@@ -128,18 +128,30 @@ class FFmpegIntegrationTests(unittest.TestCase):
             self.negated,
             self.shared_endpoints
         ):
-            shutil.copyfile(path, library / path.name)
+            library_path = library / path.name
+            shutil.copyfile(path, library_path)
+            library_files.append(library_path)
 
         result = CliRunner().invoke(
             videodup.main,
-            [str(library), "--workers", "2", "--remove-script", str(output)]
+            [str(library), "--workers", "2", "--remove-duplicates"],
+            input="y\n"
         )
 
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn("GROUP 1 (3 files)", result.output)
         self.assertIn("Hash agreement (heuristic; not a probability)", result.output)
-        self.assertTrue(output.exists())
-        self.assertIn("rm -i --", output.read_text(encoding="utf-8"))
+        self.assertIn("Permanently remove these 2 file(s)?", result.output)
+        keep_line = next(
+            line for line in result.output.splitlines()
+            if line.startswith("Group keep candidate: ")
+        )
+        keep_path = pathlib.Path(keep_line.split(": ", maxsplit=1)[1])
+        self.assertTrue(keep_path.exists())
+        self.assertEqual(
+            {path.name for path in library_files if path.exists()},
+            {"negated.mp4", "shared-endpoints.mp4", keep_path.name}
+        )
         for path in (
             self.original,
             self.copy,

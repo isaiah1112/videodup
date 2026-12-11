@@ -42,17 +42,20 @@ preservation review; these fields do not change the keep ranking.
 Directory symlinks are not traversed; symlinks to regular video files are
 included in the scan.
 
-To generate a removal script for candidates directly matched to the suggested
-keep file:
+Removal is opt-in. To permanently delete duplicate files while keeping each
+group's suggested candidate:
 
 ```sh
-uv run videodup /path/to/videos --remove-script review-removals.sh
+uv run videodup /path/to/videos --remove-duplicates
 ```
 
-The script uses `rm -i` and is never executed by VideoDup. Review its contents
-and each interactive prompt carefully. Files that are only connected through
-other matches are left for manual review, and an existing script is never
-overwritten.
+VideoDup displays the exact paths selected for removal and asks for
+confirmation; the prompt defaults to **no**. No files are removed without the
+option and confirmation. Confirming permanently deletes every other file in
+each connected duplicate group, including files linked transitively rather
+than directly to the keep candidate. Duplicate matches are heuristic, so
+carefully review the paths before confirming and keep backups of files you may
+need to restore.
 
 ## Testing and benchmarking
 
