@@ -1,5 +1,7 @@
 # VideoDup
 
+[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/isaiah1112/videodup?utm_source=readme&utm_medium=badge)
+
 VideoDup scans a directory tree for videos with similar visual content. It
 filters pairs by duration, samples five frames from each candidate, and compares
 perceptual hashes. Results are suggestions for manual review, not proof that two
